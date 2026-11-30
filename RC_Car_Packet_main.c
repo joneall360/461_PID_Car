@@ -1,3 +1,4 @@
+
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -41,7 +42,7 @@ volatile IMU_Data imu;
 static bool imu_initialized;
 volatile uint32_t imu_samples;
 
-/* Blocking delay at the configured 16 MHz system clock. */
+
 static void Delay_Ms(uint32_t milliseconds){
     uint32_t i;
     for(i = 0; i < milliseconds; i++){
@@ -49,9 +50,7 @@ static void Delay_Ms(uint32_t milliseconds){
     }
 }
 
-/* Print an integer as fixed-point with three decimal places.
- * Input 1000 -> 1.000; -250 -> -0.250.
- */
+/* Print an integer as fixed-point with three decimal places. */
 static void Print_Fixed3(int32_t value){
     char text[20], reverse[10];
     uint32_t magnitude, whole, fraction;
@@ -184,7 +183,7 @@ static bool I2C_Read(uint8_t reg, uint8_t *bytes, uint32_t length){
     return true;
 }
 
-/* Decode signed little-endian values without relying on unsigned casting. */
+/* Decode signed values without relying on unsigned casting. */
 static int16_t Signed16(const uint8_t *p){
     uint16_t value = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
     if(value & 0x8000U) return (int16_t)((int32_t)value - 65536L);
@@ -258,7 +257,6 @@ bool def_run_IMU(void){
     next.ax_mg = ((int32_t)next.ax * 1000L) / 16384L;
     next.ay_mg = ((int32_t)next.ay * 1000L) / 16384L;
     next.az_mg = ((int32_t)next.az * 1000L) / 16384L;
-    /* 131.2 counts/(degree/sec): multiply by 10000/1312 for mdps. */
     next.gx_mdps = ((int32_t)next.gx * 10000L) / 1312L;
     next.gy_mdps = ((int32_t)next.gy * 10000L) / 1312L;
     next.gz_mdps = ((int32_t)next.gz * 10000L) / 1312L;
@@ -279,6 +277,11 @@ static void Print_IMU(void){
 
 #define AXIS_MASK 0x0FFFU
 #define CONTROL_HZ 200U
+#define MOTOR_FORWARD_PIN   GPIO_PIN_1  
+#define MOTOR_REVERSE_PIN   GPIO_PIN_2  
+#define MOTOR_DIR_PINS      (MOTOR_FORWARD_PIN | MOTOR_REVERSE_PIN)
+#define THROTTLE_NEUTRAL_LO 1950U
+#define THROTTLE_NEUTRAL_HI 2150U
 
 /* Joystick mode. Both axes are 0..4095; unused fields are zero.
  * Bits 0..11 X, 12..13 mode (0), 14..15 reserved, 16..27 Y,
@@ -287,8 +290,6 @@ static void Print_IMU(void){
 static uint32_t Pack_Joystick(uint32_t steer, uint32_t throttle){
     return (steer & AXIS_MASK) | ((throttle & AXIS_MASK) << 16);
 }
-
-/* One writer publishes a complete 32-bit word for the car. */
 static volatile uint32_t received_packet = 0x08000800U;
 static volatile uint32_t applied_packet = 0x08000800U;
 static volatile uint32_t report_ticks;
@@ -312,42 +313,38 @@ void def_run_steer(uint32_t packet){
     servo_ticks = 1000U + (filtered * 1000U) / 4095U;
     PWMPulseWidthSet(PWM0_BASE, PWM_OUT_0, servo_ticks);
 }
-
+/* Includes filtering/smoothing. */
 void def_run_rear_axle(uint32_t packet){
     static uint32_t filtered = 2048U;
     uint32_t throttle = (packet >> 16) & AXIS_MASK;
     uint32_t pulse_ticks = 0;
-    uint32_t speed = 0;
     uint32_t direction = 0;
 
     filtered = Smooth_Axis(filtered, throttle);
 
-    /* Disable enable for zero output; a pulse width of zero is invalid. */
-    if(filtered >= 1950 && filtered <= 2150){
-        motor_duty = 0;
-        motor_direction = 0;
-        PWMOutputState(PWM0_BASE, PWM_OUT_4_BIT, false);
-        GPIOPinWrite(GPIO_PORTE_BASE, GPIO_PIN_0 | GPIO_PIN_1, 0);
-        return;
-    }
-    else if(filtered < 1950){
-        /* 1949..0 increases speed in the PE0 direction. */
-        speed = 1950 - filtered;
-        pulse_ticks = (speed * 99) / 1950;
-        direction = GPIO_PIN_0;
-    }
-    else{
-        /* 2151..4095 increases speed in the PE1 direction. */
-        speed = filtered - 2150;
-        pulse_ticks = (speed * 99) / (4095 - 2150);
-        direction = GPIO_PIN_1;
+    /* Distance outside the center band sets duty; the side selects 1A or 2A. */
+    if(filtered > THROTTLE_NEUTRAL_HI){
+        direction = MOTOR_FORWARD_PIN;
+        pulse_ticks = (filtered - THROTTLE_NEUTRAL_HI) * 99U /
+                      (AXIS_MASK - THROTTLE_NEUTRAL_HI);
+    } else if(filtered < THROTTLE_NEUTRAL_LO){
+        direction = MOTOR_REVERSE_PIN;
+        pulse_ticks = (THROTTLE_NEUTRAL_LO - filtered) * 99U / THROTTLE_NEUTRAL_LO;
     }
 
-    /* Period is 100 ticks; valid active widths here are 1..99 ticks. */
+    /* Coast at center, or for one 5 ms tick if filtering skips over center. */
+    if(direction == 0U || (motor_direction != 0U && direction != motor_direction)){
+        PWMOutputState(PWM0_BASE, PWM_OUT_4_BIT, false);
+        GPIOPinWrite(GPIO_PORTE_BASE, MOTOR_DIR_PINS, 0);
+        motor_duty = 0;
+        motor_direction = 0;
+        return;
+    }
+
     if(pulse_ticks == 0) pulse_ticks = 1;
-    motor_duty = pulse_ticks; /* 100 ticks per period */
+    motor_duty = pulse_ticks; 
     motor_direction = direction;
-    GPIOPinWrite(GPIO_PORTE_BASE, GPIO_PIN_0 | GPIO_PIN_1, direction);
+    GPIOPinWrite(GPIO_PORTE_BASE, MOTOR_DIR_PINS, direction);
     PWMPulseWidthSet(PWM0_BASE, PWM_OUT_4, pulse_ticks);
     PWMOutputState(PWM0_BASE, PWM_OUT_4_BIT, true);
 }
@@ -377,12 +374,11 @@ void configure(void){
     while(!SysCtlPeripheralReady(SYSCTL_PERIPH_GPIOE)){}
     while(!SysCtlPeripheralReady(SYSCTL_PERIPH_PWM0)){}
     while(!SysCtlPeripheralReady(SYSCTL_PERIPH_ADC0)){}
-
-    /* 16 MHz / 16 = 1 MHz: each PWM tick is one microsecond. */
+    
     SysCtlPWMClockSet(SYSCTL_PWMDIV_16);
     GPIOPinTypeADC(GPIO_PORTB_BASE, GPIO_PIN_5 | GPIO_PIN_4);
-    GPIOPinTypeGPIOOutput(GPIO_PORTE_BASE, GPIO_PIN_0 | GPIO_PIN_1);
-    GPIOPinWrite(GPIO_PORTE_BASE, GPIO_PIN_0 | GPIO_PIN_1, 0);
+    GPIOPinWrite(GPIO_PORTE_BASE, MOTOR_DIR_PINS, 0);
+    GPIOPinTypeGPIOOutput(GPIO_PORTE_BASE, MOTOR_DIR_PINS);
 
     GPIOPinConfigure(GPIO_PB6_M0PWM0);
     GPIOPinTypePWM(GPIO_PORTB_BASE, GPIO_PIN_6);
@@ -444,9 +440,9 @@ static void Print_Readings(bool fresh_imu){
     printf("Servo PB5=%u cmd=%d deg %u us | Motor PB4=%u duty=%u%% ",
            (unsigned)(packet & AXIS_MASK), angle, (unsigned)pulse,
            (unsigned)((packet >> 16) & AXIS_MASK), (unsigned)duty);
-    if(direction == GPIO_PIN_1) fputs("PE1", stdout);
-    else if(direction == GPIO_PIN_0) fputs("PE0", stdout);
-    else fputs("off", stdout);
+    if(direction == MOTOR_FORWARD_PIN) fputs("FWD", stdout);
+    else if(direction == MOTOR_REVERSE_PIN) fputs("REV", stdout);
+    else fputs("OFF", stdout);
     putchar('\n');
     if(fresh_imu) Print_IMU();
     else fputs("IMU --", stdout);
@@ -472,7 +468,7 @@ int main(void){
             ADCIntClear(ADC0_BASE, 2);
             ADCSequenceDataGet(ADC0_BASE, 2, sample);
             ADCProcessorTrigger(ADC0_BASE, 2);
-            /* Local handoff today; a future receiver supplies this same word. */
+            /* Local handoff for now */
             received_packet = Pack_Joystick(sample[0], sample[1]);
         }
         if(imu_initialized && def_run_IMU()) fresh_imu = true;
